@@ -45,8 +45,10 @@ params:
   # --- Poses -----------------------------------------------------------------
   # The tool frame and poses are ROBOT variables now, set by the robot program
   # "init" (run before they are read): trf, slot1_pose (gripper down on the lens
-  # in slot 1), slot1_pose_up (above slot 1), slot_pitch (pose offset slot to slot), align_pose,
-  # park_pose (not set = above slot 1). See lens_cell.ROBOT_VARS.
+  # in slot 1), slot1_pose_up (above slot 1), slot_pitch (pose offset slot to slot),
+  # slot_sideways_dist (slide onto / off the lens at the slot; not set = none), align_pose,
+  # park_pose (not set = above slot 1), shipment (SHIPMENT position in JOINT angles, reached
+  # with MoveJoints after the park pose; SHIPMENT faults if not set). See lens_cell.ROBOT_VARS.
   n_slots:
     type: int
     default: 4
@@ -80,7 +82,7 @@ params:
     default: 5.0
     editable_when_idle: true
     persist: true
-    description: The lens z stays within align_pose +/- this. CHECK THE LENS CANNOT REACH THE CAMERA.
+    description: The lens z stays within align_pose +/- this, or, once start_beam_diameter_um is reached, within the sized pose +/- this (up to 2x this from align_pose). CHECK THE LENS CANNOT REACH THE CAMERA.
   z_scan_mm:
     type: float
     default: 0.0
@@ -101,7 +103,7 @@ params:
     description: Largest single x/y move while aligning.
   cal_step_mm:
     type: float
-    default: 1.0
+    default: 0.75
     editable_when_idle: true
     persist: true
     description: x/y calibration move; the beam must stay inside the active area.
@@ -111,6 +113,18 @@ params:
     editable_when_idle: true
     persist: true
     description: Give up a target after this long (the cycle then returns the lens).
+  start_beam_diameter_um:
+    type: float
+    default: 0.0
+    editable_when_idle: true
+    persist: true
+    description: Beam diameter wanted at the start of calibration, um. If the lens gives a beam further than start_beam_tolerance_um from it, calibration first moves the lens in z (searching within z_limit_mm of align_pose) to get it; once reached, the z limits are z_limit_mm around that sized pose. Not reached = FAULT (the lens stays in the gripper at the best z found). Later lenses of the same PROD run start from that pose. 0 = off.
+  start_beam_tolerance_um:
+    type: float
+    default: 30.0
+    editable_when_idle: true
+    persist: true
+    description: How close to start_beam_diameter_um the starting beam must be, um.
 
   # --- Logo (after alignment) -------------------------------------------------
   draw_logo:

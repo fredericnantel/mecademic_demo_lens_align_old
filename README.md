@@ -961,7 +961,7 @@ app_logic/                    # The laser lens alignment demo
     config.yaml               # Devices, manual actions, step sequences
     context.yaml              # Poses, speeds, alignment settings; held_lens / next_slot
     home.py                   # HOME task — park above the lens holder
-    shipment.py               # SHIPMENT task — park, open the gripper if empty
+    shipment.py               # SHIPMENT task — park, then MoveJoints to the robot variable 'shipment', open the gripper if empty
     prod.py                   # PROD task — one lens per cycle: pick, calibrate, align, return
     calib.py                  # CALIBRATION task — calibrate the held lens only
     manual_actions.py         # Pick up / Drop off / Align once / target controls

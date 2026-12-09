@@ -9,7 +9,9 @@ Poses and the tool frame are ROBOT variables, set by the robot program
 "init" (run with StartProgram before they are read, see robot_vars()):
 trf, slot1_pose (gripper down on the lens in slot 1), slot1_pose_up (above
 slot 1, approach / retreat), slot_pitch
-(pose offset from one slot to the next), align_pose, park_pose. Speeds and
+(pose offset from one slot to the next), slot_sideways_dist (the horizontal
+slide into / out of the lens at the slot, see pick() / place()), align_pose,
+park_pose. Speeds and
 alignment settings are params in context.yaml (Variables tab). Two
 persistent variables track the lenses:
 
@@ -24,6 +26,7 @@ on ``context.stop_requested()``.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from typing import Dict, Optional
 
@@ -35,11 +38,11 @@ import numpy as np
 try:
     from . import beam_analysis
     from .beam_alignment import (AlignAborted, AlignConfig, MecademicLensRobot, ResultReader,
-                                 align, calibrate)
+                                 _area_centre, align, calibrate)
 except ImportError:  # pragma: no cover - depends on how the workspace is loaded
     import beam_analysis
     from beam_alignment import (AlignAborted, AlignConfig, MecademicLensRobot, ResultReader,
-                                align, calibrate)
+                                _area_centre, align, calibrate)
 
 ROBOT = "robot"
 GRIPPER = "gripper"
@@ -60,6 +63,8 @@ DEFAULTS = {
     "max_step_mm": 5.0,
     "cal_step_mm": 1.0,
     "target_timeout_s": 120.0,
+    "start_beam_diameter_um": 0.0,
+    "start_beam_tolerance_um": 30.0,
     "draw_logo": True,
     "logo_width_frac": 0.6,
     "logo_spot_um": 0.0,
@@ -103,8 +108,12 @@ ROBOT_VARS = {
     "slot1_pose": "pose",      # gripper DOWN on the lens in slot 1 (where it closes / opens)
     "slot1_pose_up": "pose",   # above slot 1 (approach / retreat); other slots: + pitch
     "slot_pitch": "pose",      # offset from one slot to the next, e.g. (8.333, 0, 0, 0, 0, 0)
+    "slot_sideways_dist": "pose?",  # slide onto the lens before closing (pick) / off it
+                                    # after opening (place); not set = straight down / up
     "align_pose": "pose",      # lens in the beam, where calibration starts
-    "park_pose": "pose?",      # HOME / SHIPMENT pose; not set = above slot 1
+    "park_pose": "pose?",      # HOME pose; not set = above slot 1
+    "shipment": "pose?",       # SHIPMENT position in JOINTS (6 angles, degrees; MoveJoints);
+                               # required by SHIPMENT only
 }
 
 
@@ -183,6 +192,19 @@ def slot_poses(devices: Dict, context, slot: int) -> tuple[list[float], list[flo
     return up, down
 
 
+def slot_side_poses(devices: Dict, context, slot: int) -> tuple[list[float], list[float]]:
+    """(up, down) poses beside slot *slot*: its slot_poses() minus
+    slot_sideways_dist (a pose offset, WRF, like slot_pitch). pick() comes down
+    here and slides by +slot_sideways_dist onto the lens before closing;
+    place() opens at the slot and slides back here before going up. With
+    slot_sideways_dist not set these are the slot poses themselves."""
+    up, down = slot_poses(devices, context, slot)
+    side = robot_var(devices, "slot_sideways_dist")
+    if not side:
+        return up, down
+    return ([u - s for u, s in zip(up, side)], [d - s for d, s in zip(down, side)])
+
+
 def park_pose(devices: Dict, context) -> list[float]:
     return robot_var(devices, "park_pose") or slot_poses(devices, context, 1)[0]
 
@@ -239,17 +261,77 @@ def publish_geometry(devices: Dict, context) -> None:
     _publish(context, "cell_geometry", geometry)
 
 
-def publish_calibration(context, cal) -> None:
-    """The held lens's focus curve for the custom view (channel "lens_calibration")."""
+def _euler_matrix(rx, ry, rz) -> np.ndarray:
+    """Mecademic Euler angles (degrees, mobile XYZ): R = Rx(rx) Ry(ry) Rz(rz)."""
+    a, b, c = np.radians([rx, ry, rz])
+    Rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    Ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
+    Rz = np.array([[np.cos(c), -np.sin(c), 0], [np.sin(c), np.cos(c), 0], [0, 0, 1]])
+    return Rx @ Ry @ Rz
+
+
+def offset_from_align(devices: Dict, pose) -> Optional[np.ndarray]:
+    """pose - align_pose in align_pose's frame (mm; the tool-frame x / y / z
+    the custom view's Lens position panels use), or None."""
+    try:
+        align_pose = [float(v) for v in robot_var(devices, "align_pose")]
+        R = _euler_matrix(*align_pose[3:6])
+        return R.T @ (np.asarray(pose[:3], float) - np.asarray(align_pose[:3]))
+    except Exception:
+        return None
+
+
+def beam_centre_path(cal, data: Optional[dict], start_offset, n: int = 9):
+    """Where the lens must be for the beam to land on the centre of the active
+    area, at n heights over the calibration's z range: [[x, y, z], ...] in mm,
+    offset from align_pose (start_offset: where calibration started, same
+    frame). From the fitted lens model; None if it can't be worked out."""
+    try:
+        if start_offset is None or not data:
+            return None
+        geo = _area_centre(data)
+        if geo is None:
+            return None
+        centre = geo[0]
+        # calibration's p = 0 is the centred pose, not where it started
+        start_offset = np.asarray(start_offset, float) + getattr(cal.lens, "origin", np.zeros(3))
+        last = cal.chain.last if cal.chain is not None else None
+        if last is not None:
+            p_ref, c_ref = last
+        elif data.get("found") and data.get("x_um") is not None:
+            p_ref, c_ref = cal.lens.p, np.array([data["x_um"], data["y_um"]], float)
+        else:
+            return None
+        zmin, zmax = cal.z_limits_mm
+        out = []
+        for z in np.linspace(zmin, zmax, n):
+            x, y = cal.model.xy_for(p_ref, centre - c_ref, z)
+            o = start_offset + np.array([x, y, z])
+            if not np.all(np.isfinite(o)):
+                return None
+            out.append([round(float(v), 4) for v in o])
+        return out
+    except Exception:
+        return None
+
+
+def publish_calibration(context, cal, beam_centre=None, z0: Optional[float] = None) -> None:
+    """The held lens's focus curve for the custom view (channel "lens_calibration").
+
+    beam_centre: beam_centre_path() (the view's red dot: lens x / y putting the
+    beam on the active area's centre, vs z). z0: calibration's z = 0 as an
+    offset from align_pose; z values are published from align_pose like the
+    view's lens z (None: as calibration has them)."""
     focus = getattr(cal, "focus", None)
-    value = {"lens": held_lens(context), "side": int(cal.side),
-             "z_limits_mm": [float(v) for v in cal.z_limits_mm],
+    z0 = float(z0 or 0.0)
+    value = {"lens": held_lens(context), "side": int(cal.side), "beam_centre_mm": beam_centre,
+             "z_limits_mm": [round(float(v) + z0, 4) for v in cal.z_limits_mm],
              "reachable_d_um": (None if cal.reachable_d_um is None
                                 else [round(float(v), 1) for v in cal.reachable_d_um])}
     if focus is not None:
-        value.update(focus_z_mm=round(focus.zf, 3), focus_d_um=round(focus.d0, 1),
+        value.update(focus_z_mm=round(focus.zf + z0, 3), focus_d_um=round(focus.d0, 1),
                      um_per_mm=round(focus.k, 2),
-                     points=[[round(z, 3), round(d, 1)] for z, d in focus.points])
+                     points=[[round(z + z0, 3), round(d, 1)] for z, d in focus.points])
     _publish(context, "lens_calibration", value)
 
 
@@ -258,6 +340,15 @@ def move_lin(devices: Dict, context, target: list[float]) -> None:
     robot = devices[ROBOT]
     check_abort(context)
     robot.api.MoveLin(*target)
+    robot.api.WaitIdle()
+    check_abort(context)
+
+
+def move_joints(devices: Dict, context, joints: list[float]) -> None:
+    """One joint move (MoveJoints, degrees), waited for; refused once ABORT was asked."""
+    robot = devices[ROBOT]
+    check_abort(context)
+    robot.api.MoveJoints(*joints)
     robot.api.WaitIdle()
     check_abort(context)
 
@@ -274,7 +365,22 @@ def current_pose(devices: Dict) -> Optional[list[float]]:
 
 def park(devices: Dict, context) -> None:
     """Straight up to the park height first (if lower), then to the park pose."""
-    target = park_pose(devices, context)
+    _up_then_to(devices, context, park_pose(devices, context))
+
+
+def go_to_shipment(devices: Dict, context) -> None:
+    """Park (straight up to the park height first if lower, then the park
+    pose), then MoveJoints to the robot variable "shipment" (joint angles)."""
+    joints = robot_var(devices, "shipment")
+    if not joints:
+        raise CellError(f"robot variable 'shipment' is not set: the robot program "
+                        f"'{INIT_PROGRAM}' must set it to the shipment joint angles "
+                        f"(6 values, degrees)")
+    park(devices, context)
+    move_joints(devices, context, joints)
+
+
+def _up_then_to(devices: Dict, context, target) -> None:
     p = current_pose(devices)
     if p is not None and p[2] < target[2] - 0.01:
         move_lin(devices, context, [p[0], p[1], target[2], *p[3:]])
@@ -305,7 +411,9 @@ def gripper_is_open(gripper) -> bool:
 
 def pick(devices: Dict, context, slot: int) -> None:
     """Take the lens from *slot*; held_lens is set as soon as the gripper closes.
-    The gripper is opened first only if it isn't already open."""
+    The gripper is opened first only if it isn't already open. Comes down
+    beside the lens (slot_side_poses), slides sideways onto it
+    (+slot_sideways_dist), closes, then goes straight up."""
     if held_lens(context):
         raise CellError(f"a lens (slot {held_lens(context)}) is already in the gripper: "
                         f"use Drop off first")
@@ -315,8 +423,11 @@ def pick(devices: Dict, context, slot: int) -> None:
     if not gripper_is_open(gripper):
         gripper.release()
         gripper_wait(context, "gripper_open_wait_s")
-    move_lin(devices, context, up)
-    move_lin(devices, context, down)
+    side_up, side_down = slot_side_poses(devices, context, slot)
+    move_lin(devices, context, side_up)
+    move_lin(devices, context, side_down)
+    if side_down != down:
+        move_lin(devices, context, down)                 # slide onto the lens
     gripper.grip()
     if context is not None:
         context.set_variable("held_lens", int(slot))
@@ -325,7 +436,9 @@ def pick(devices: Dict, context, slot: int) -> None:
 
 
 def place(devices: Dict, context, slot: Optional[int] = None) -> int:
-    """Put the held lens back in its slot (or *slot*); held_lens back to 0. Returns the slot."""
+    """Put the held lens back in its slot (or *slot*); held_lens back to 0. Returns the slot.
+    Goes straight down onto the slot, opens, slides sideways off the lens
+    (-slot_sideways_dist), then goes up."""
     slot = int(slot or held_lens(context))
     if not slot:
         raise CellError("no lens in the gripper (held_lens = 0)")
@@ -338,16 +451,62 @@ def place(devices: Dict, context, slot: Optional[int] = None) -> int:
     if context is not None:
         context.set_variable("held_lens", 0)
     gripper_wait(context, "gripper_open_wait_s")
-    move_lin(devices, context, up)
+    side_up, side_down = slot_side_poses(devices, context, slot)
+    if side_down != down:
+        move_lin(devices, context, side_down)            # slide off the lens
+    move_lin(devices, context, side_up)
     return slot
 
 
-def go_to_beam(devices: Dict, context) -> None:
-    """The lens into the beam, at the alignment start pose."""
+# Where calibration's centring last put the lens (a robot pose, TRF in WRF),
+# for the task run that found it: PROD's later cycles start there instead of
+# at align_pose, so they don't recentre again. Keyed on the running task, so
+# a new PROD run (or any other task) starts from align_pose again.
+_centred_start = {"run": None, "pose": None}
+
+
+def _run_key(context):
+    """The running task (one PROD run = one task, over all its cycles); the
+    context itself when there is no task binding (tests)."""
+    flags = getattr(context, "_task_flags", None)
+    return flags[0] if flags else context
+
+
+def centred_start_pose(context) -> Optional[list[float]]:
+    """The centred start pose found earlier in this task run, or None."""
+    if context is not None and _centred_start["run"] is _run_key(context):
+        return list(_centred_start["pose"])
+    return None
+
+
+def _remember_centred_start(devices: Dict, context, start, cal) -> None:
+    """If calibration's centring moved the lens (cal.lens.origin, tool frame,
+    from *start*), remember start + that move as this run's start pose."""
+    origin = np.asarray(getattr(cal.lens, "origin", np.zeros(3)), float)
+    if context is None or start is None or np.linalg.norm(origin) < 1e-3:
+        return
+    pose = list(start)
+    pose[:3] = (np.asarray(start[:3], float) + _euler_matrix(*start[3:6]) @ origin).tolist()
+    _centred_start.update(run=_run_key(context), pose=[round(float(v), 4) for v in pose])
+    off = offset_from_align(devices, pose)
+    where = "" if off is None else (f" ({off[0]:+.3f}, {off[1]:+.3f}, {off[2]:+.3f} mm "
+                                    f"from align_pose)")
+    try:
+        _vision(devices).logger.info(f"beam recentred / resized: later lenses in this run "
+                                     f"start at that pose{where}")
+    except Exception:
+        pass
+
+
+def go_to_beam(devices: Dict, context, use_centred: bool = False) -> None:
+    """The lens into the beam, at the alignment start pose: align_pose, or
+    (use_centred, PROD) the centred pose an earlier calibration of this run
+    found, if any."""
     if not held_lens(context):
         raise CellError("no lens in the gripper: use Pick up first")
     setup_motion(devices, context)
-    move_lin(devices, context, robot_var(devices, "align_pose"))
+    pose = centred_start_pose(context) if use_centred else None
+    move_lin(devices, context, pose or robot_var(devices, "align_pose"))
 
 
 def advance_slot(context) -> int:
@@ -396,6 +555,9 @@ def align_config(context, n_targets: Optional[int] = None) -> AlignConfig:
         max_step_mm=float(param(context, "max_step_mm")),
         cal_step_mm=float(param(context, "cal_step_mm")),
         target_timeout_s=float(param(context, "target_timeout_s")),
+        start_d_um=float(param(context, "start_beam_diameter_um")) or None,
+        start_d_tolerance_um=float(param(context, "start_beam_tolerance_um")),
+        sized_z_limits_mm=(-z, z),      # sized start reached: z_limit_mm around it
         lateral_cal_file=None,          # lenses are swapped: always measure the held one
     )
 
@@ -440,7 +602,7 @@ def log_start_beam(devices: Dict, context) -> None:
 
 
 def run_calibration(devices: Dict, context, cfg: Optional[AlignConfig] = None):
-    """calibrate() on the held lens (targets hidden meanwhile). The lens ends where it started.
+    """calibrate() on the held lens (targets hidden meanwhile). The lens ends with the beam centred.
 
     Also ends the frozen logo display: the live view is back for calibration.
     """
@@ -451,9 +613,30 @@ def run_calibration(devices: Dict, context, cfg: Optional[AlignConfig] = None):
     set_targets(devices, False)
     get_data = lambda: (vision.last_result() or {}).get("data")   # noqa: E731
     log_start_beam(devices, context)
+    start = current_pose(devices)
+    start_offset = offset_from_align(devices, start) if start is not None else None
+    if start_offset is not None and abs(start_offset[2]) > 1e-4:
+        # z_limit_mm is about align_pose: the lens starts elsewhere in z (a pose
+        # sized earlier in this run), so its limits relative to here move.
+        # Only for a start at the beam, inside that z window; otherwise the
+        # limits stay relative to the start (as before), with a warning.
+        zs = float(start_offset[2])
+        lo, hi = cfg.z_limits_mm
+        if np.hypot(start_offset[0], start_offset[1]) <= 10.0 and lo <= zs <= hi:
+            cfg = dataclasses.replace(cfg, z_limits_mm=(lo - zs, hi - zs))
+        else:
+            vision.logger.warning(
+                f"calibration starts {start_offset[0]:+.2f}, {start_offset[1]:+.2f}, "
+                f"{zs:+.2f} mm from align_pose (not at the beam): z limits are taken "
+                f"relative to here")
+            start_offset = None
     cal = calibrate(get_data, MecademicLensRobot(devices[ROBOT], "trf"), cfg,
                     log=vision.logger.info, should_abort=abort)
-    publish_calibration(context, cal)
+    _remember_centred_start(devices, context, start, cal)
+    z0 = None
+    if start_offset is not None:
+        z0 = float(start_offset[2] + getattr(cal.lens, "origin", np.zeros(3))[2])
+    publish_calibration(context, cal, beam_centre_path(cal, get_data(), start_offset), z0)
     return cal
 
 
@@ -477,7 +660,9 @@ def run_alignment(devices: Dict, context, n_targets: Optional[int] = None):
             if ((vision.last_result() or {}).get("data") or {}).get("target", {}).get("done"):
                 beam_analysis.reset_targets()     # a finished sequence (target_count) starts over
                 wait_frames(devices)
-            summary = align(get_data, lens_robot, cal, cfg, log=vision.logger.info,
+            # cal's z limits are relative to where it started (maybe not align_pose)
+            acfg = dataclasses.replace(cfg, z_limits_mm=tuple(cal.z_limits_mm))
+            summary = align(get_data, lens_robot, cal, acfg, log=vision.logger.info,
                             should_abort=abort, should_stop=stop)
         beam_analysis.enable_targets(False)
         if bool(param(context, "draw_logo")) and not (stop is not None and stop()):

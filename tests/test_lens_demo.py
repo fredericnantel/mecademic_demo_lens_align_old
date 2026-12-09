@@ -42,6 +42,7 @@ class Bench:
     a, a2 = np.zeros(2), np.zeros(2)                   # sideways shift per mm / mm^2 of z
     d0, k, zf = D0_UM, K_UM_PER_MM, ZF_MM
     jitter_um = 0.0                                    # per-frame centre scatter (vibration)
+    align_offset = np.zeros(3)                         # lens (bench mm) at align_pose
     k3 = 0.0                                           # x/y not quite linear: +k3*r^2 per mm^2
 
     def __init__(self, seed=0):
@@ -122,8 +123,13 @@ class FakeRobotApi:
     def MoveLin(self, *p):
         self.moves.append(("lin", list(p)))
         self.pose = list(p)
+        # near align_pose the lens lands where the pose says (bench.align_offset
+        # at align_pose, tool frame); elsewhere (slots) it doesn't matter
+        from app_logic.lens_cell import _euler_matrix
+        align = np.array(self.init_vars.get("align_pose") or [0.0] * 6, float)
+        off = _euler_matrix(*align[3:]).T @ (np.array(p[:3], float) - align[:3])
         with self.bench.lock:
-            self.bench.lens[:] = 0.0
+            self.bench.lens[:] = self.bench.align_offset + (off if np.linalg.norm(off) < 10 else 0.0)
 
     def MoveLinRelTrf(self, dx, dy, dz, *_):
         self.moves.append(("rel", (dx, dy, dz)))
@@ -147,6 +153,9 @@ class FakeRobotApi:
 
     def GetRtTargetCartPos(self):
         return list(self.pose)
+
+    def MoveJoints(self, *j):
+        self.moves.append(("joints", list(j)))
 
     def SetTrf(self, *a): pass
     def SetCartLinVel(self, v): self.vel = float(v)
@@ -304,6 +313,41 @@ def test_slot_pitch_is_a_pose_offset_in_any_direction():
     assert lens_cell.park_pose(devices, None) == [1, 2, 3, 4, 5, 6]
 
 
+def _pick_place_moves(init_vars):
+    from app_logic import lens_cell
+    devices, api = _robot_only(init_vars)
+    devices["gripper"] = FakeDevice("gripper")
+    ctx = FakeContext(FAST)
+    lens_cell.pick(devices, ctx, 2)
+    picked = [m[1] for m in api.moves]
+    api.moves.clear()
+    lens_cell.place(devices, ctx)
+    placed = [m[1] for m in api.moves]
+    up, down = lens_cell.slot_poses(devices, ctx, 2)
+    return picked, placed, up, down, devices["gripper"].calls
+
+
+def test_pick_and_place_slide_sideways_by_slot_sideways_dist():
+    side = [0.0, 3.0, 0.0, 0.0, 0.0, 0.0]
+    picked, placed, up, down, calls = _pick_place_moves(
+        {**ROBOT_INIT_VARS, "slot_sideways_dist": side})
+    beside = lambda p: [v - s for v, s in zip(p, side)]
+    # pick: down beside the lens, slide onto it, (close), straight up
+    assert picked == [beside(up), beside(down), down, up]
+    # place: straight down, (open), slide off the lens, straight up
+    assert placed == [up, down, beside(down), beside(up)]
+    assert calls == ["release", "grip", "release"]
+
+
+@pytest.mark.parametrize("side", [None, [], [0, 0, 0, 0, 0, 0]])
+def test_pick_and_place_without_slot_sideways_dist_go_straight(side):
+    vars_ = dict(ROBOT_INIT_VARS)
+    if side is not None:
+        vars_["slot_sideways_dist"] = side
+    picked, placed, up, down, _ = _pick_place_moves(vars_)
+    assert picked == [up, down, up] and placed == [up, down, up]
+
+
 def test_a_missing_robot_variable_is_reported():
     from app_logic import lens_cell
     devices, _ = _robot_only({k: v for k, v in ROBOT_INIT_VARS.items() if k != "slot1_pose_up"})
@@ -375,6 +419,36 @@ def test_home_parks_straight_up_first(cell):
     home(cell, FakeContext(FAST))
     park = lens_cell.park_pose(cell, None)
     assert api.moves == [("lin", [30.0, 150.0, park[2], -90.0, -90.0, 0.0]), ("lin", park)]
+
+
+SHIPMENT_JOINTS = [0.0, -60.0, 60.0, 0.0, 0.0, 0.0]
+
+
+def test_shipment_parks_then_moves_joints_to_the_shipment_robot_variable():
+    """SHIPMENT: straight up to the park height (if lower), the park pose, then
+    MoveJoints to the robot variable "shipment"; the gripper opens (no lens held)."""
+    from app_logic import lens_cell
+    from app_logic.shipment import shipment
+    devices, api = _robot_only({**ROBOT_INIT_VARS, "shipment": SHIPMENT_JOINTS})
+    devices["gripper"] = FakeDevice("gripper")
+    api.pose = [30.0, 150.0, 12.0, -90.0, -90.0, 0.0]
+    ctx = FakeContext(FAST)
+    shipment(devices, ctx)
+    park = lens_cell.park_pose(devices, None)
+    assert api.moves == [("lin", [30.0, 150.0, park[2], -90.0, -90.0, 0.0]), ("lin", park),
+                         ("joints", SHIPMENT_JOINTS)]
+    assert devices["gripper"].calls == ["release"]
+    assert ctx.steps == ["Set up motion", "Move to shipment pose", "Open gripper"]
+
+
+def test_shipment_without_the_robot_variable_is_a_fault():
+    from app_logic import lens_cell
+    from app_logic.shipment import shipment
+    devices, api = _robot_only()                        # no "shipment" variable
+    devices["gripper"] = FakeDevice("gripper")
+    with pytest.raises(lens_cell.CellError, match="'shipment' is not set"):
+        shipment(devices, FakeContext(FAST))
+    assert api.moves == [] and devices["gripper"].calls == []
 
 
 def _dist_to_polyline(p, pts):
@@ -579,3 +653,186 @@ def test_custom_view_locates_the_lens_in_the_tool_frame():
     assert lens_location(mid, geo)["where"] == "slot" and lens_location(mid, geo)["slot"] == 3
     assert lens_location([300, 0, 300, 0, 0, 0], geo)["where"] == "moving"
     assert lens_location(align, None)["where"] == "unknown"
+
+
+@pytest.mark.parametrize("offset", [(2.2, -1.0, 0.0), (-2.2, 1.6, 0.0)])
+def test_calibration_first_brings_an_off_centre_beam_to_the_centre(offset):
+    """The lens starts with the beam clipped by the edge of the active area:
+    calibrate() first moves it in x/y (z unchanged) until the beam is near the
+    centre, then calibrates normally from there."""
+    from app_logic import lens_cell
+    bench = Bench()
+    bench.lens[:] = offset
+    cell = _make_cell(bench=bench)
+    try:
+        first = cell["vision"].wait_for_result(timeout=5)["data"]
+        assert first["found"] and first["clipped"]
+        cal = lens_cell.run_calibration(cell, FakeContext(FAST))
+    finally:
+        _stop_cell(cell)
+    area = np.array(first["area_px"], float) * PIXEL_UM
+    centre = area[:2] + area[2:] / 2
+    beam = bench.centre(bench.lens)                   # where the beam really is now
+    assert np.hypot(*(beam - centre)) <= 0.1 * area[2:].min()
+    assert abs(bench.lens[2] - offset[2]) < 1e-9      # z untouched
+    assert np.allclose(cal.lens.p, 0.0)               # calibration starts at the centred pose
+
+
+@pytest.mark.parametrize("bench_cls, params, offset", [(Bench, None, (2.2, -1.0, 0.0)),
+                                                        (RigBench, RIG_PARAMS, (0.4, -0.3, 0.0))])
+def test_calibration_publishes_where_the_beam_hits_the_area_centre(bench_cls, params, offset):
+    """lens_calibration["beam_centre_mm"] (the custom view's red dot): lens
+    x / y, offset from align_pose, that put the beam on the centre of the
+    active area, at heights over the z range. The lens starts away from
+    the centre (as the robot sees it: at align_pose), so the path is not
+    simply align_pose."""
+    from app_logic import lens_cell
+    bench = bench_cls()
+    bench.lens[:] = offset                            # beam off-centre at the align pose
+    cell = _make_cell(params, bench=bench)
+    try:
+        cell["robot"].api.pose = list(ROBOT_INIT_VARS["align_pose"])
+        first = cell["vision"].wait_for_result(timeout=5)["data"]
+        ctx = FakeContext(FAST)
+        lens_cell.run_calibration(cell, ctx)
+    finally:
+        _stop_cell(cell)
+    path = ctx.published["lens_calibration"]["beam_centre_mm"]
+    assert path and len(path) == 9
+    zs = [p[2] for p in path]
+    assert zs[0] == pytest.approx(-3.0) and zs[-1] == pytest.approx(3.0)
+    area = np.array(first["area_px"], float) * PIXEL_UM
+    centre = area[:2] + area[2:] / 2
+    # align_pose is bench.lens == offset; a lens at align_pose + o is at offset + o
+    errs = [np.hypot(*(bench.centre(np.array(p) + offset) - centre)) for p in path]
+    assert max(errs) < 40.0, errs                     # rig bench: ~26 um at a z end (0.04 mm of lens)
+    assert np.hypot(path[4][0] + offset[0], path[4][1] + offset[1]) < 2.0
+
+
+def test_prod_reuses_the_centred_pose_for_the_rest_of_the_run(monkeypatch):
+    """align_pose leaves the beam clipped: the first cycle's calibration
+    recentres; the next cycle (same run) goes straight to the centred pose and
+    doesn't recentre. A new run (another context) starts from align_pose."""
+    from app_logic import lens_cell
+    from app_logic.prod import prod_cycle
+    origins = []
+    real = lens_cell.calibrate
+
+    def spy(*a, **k):
+        cal = real(*a, **k)
+        origins.append(cal.lens.origin.copy())
+        return cal
+
+    monkeypatch.setattr(lens_cell, "calibrate", spy)
+    bench = Bench()
+    bench.align_offset = np.array([2.2, -1.0, 0.0])
+    cell = _make_cell(bench=bench)
+    try:
+        ctx = FakeContext(FAST)
+        prod_cycle(cell, ctx)
+        prod_cycle(cell, ctx)
+        lins = [m[1] for m in cell["robot"].api.moves if m[0] == "lin"]
+        prod_cycle(cell, FakeContext(FAST, {"next_slot": 3}))    # a new PROD run
+    finally:
+        _stop_cell(cell)
+    align = ROBOT_INIT_VARS["align_pose"]
+    assert np.hypot(*origins[0][:2]) > 0.5                       # first lens: recentred
+    assert np.hypot(*origins[1][:2]) < 1e-9, origins[1]          # second: already centred
+    beam_poses = [p for p in lins if np.linalg.norm(np.subtract(p[:3], align[:3])) < 10]
+    assert np.allclose(beam_poses[0], align)
+    assert not np.allclose(beam_poses[1], align)                 # centred pose
+    assert np.hypot(*origins[2][:2]) > 0.5                       # new run: from align_pose
+
+
+def test_calibration_redoes_a_clipping_step_smaller(caplog):
+    """The beam starts near the +x edge (no centring): a full +x calibration
+    step clips it, so the step is redone smaller instead of failing; the
+    calibration still models the bench."""
+    import dataclasses
+    from app_logic import lens_cell
+    bench = Bench()
+    bench.align_offset = np.array([1.77, 0.0, 0.0])      # beam centre ~1720 um of 2208
+    cell = _make_cell(bench=bench)
+    ctx = FakeContext(FAST)
+    cfg = dataclasses.replace(lens_cell.align_config(ctx), center_first=False, cal_step_mm=1.0)
+    try:
+        cell["robot"].api.MoveLin(*ROBOT_INIT_VARS["align_pose"])
+        time.sleep(0.2)
+        first = cell["vision"].wait_for_result(timeout=5)["data"]
+        assert first["found"] and not first["clipped"]
+        with caplog.at_level(logging.INFO, logger="test.lens.vision"):
+            cal = lens_cell.run_calibration(cell, ctx, cfg)
+    finally:
+        _stop_cell(cell)
+    retries = [r.getMessage() for r in caplog.records if "redoing the step smaller" in r.getMessage()]
+    assert any("at +x" in m for m in retries), retries
+    J = cal.model.J_at(0.0)
+    assert np.allclose(J, bench.J, rtol=0.05, atol=15), J
+
+
+def test_prod_sizes_the_starting_beam_and_keeps_that_pose(monkeypatch):
+    """start_beam_diameter_um: the first lens's beam (474 um at align_pose) is
+    brought to ~330 um by a z move (searched within align_pose +/- z_limit_mm)
+    before calibrating; the z limits are then z_limit_mm around that sized
+    pose. The next lens of the same run starts there (no resizing, same
+    limits). The view gets z in align_pose terms."""
+    from app_logic import lens_cell
+    from app_logic.prod import prod_cycle
+    cals, published, zs = [], [], []
+    real = lens_cell.calibrate
+
+    def spy(*a, **k):
+        cal = real(*a, **k)
+        cals.append((cal.lens.origin.copy(), tuple(cal.z_limits_mm)))
+        return cal
+
+    monkeypatch.setattr(lens_cell, "calibrate", spy)
+    bench = Bench()
+    cell = _make_cell(bench=bench)
+    api = cell["robot"].api
+    real_rel = api.MoveLinRelTrf
+
+    def rel(*a):
+        real_rel(*a)
+        zs.append(float(bench.lens[2]))
+
+    api.MoveLinRelTrf = rel
+    target = 330.0
+    try:
+        ctx = FakeContext({**FAST, "start_beam_diameter_um": target, "start_beam_tolerance_um": 20})
+        for _ in range(2):
+            prod_cycle(cell, ctx)
+            published.append(ctx.published["lens_calibration"])
+    finally:
+        _stop_cell(cell)
+    (o1, lim1), (o2, lim2) = cals
+    z_goal = -3.0 + np.sqrt(target ** 2 - 150.0 ** 2) / 150.0         # bench: -1.04 mm
+    assert abs(o1[2] - z_goal) < 20 / 150.0 * 1.5, o1                   # within ~tolerance
+    assert lim1 == pytest.approx((-3.0, 3.0)) and lim2 == pytest.approx((-3.0, 3.0))
+    assert np.linalg.norm(o2) < 1e-9, o2                                # next lens: already there
+    for p in published:                                                 # view: from align_pose
+        assert p["z_limits_mm"] == pytest.approx([o1[2] - 3.0, o1[2] + 3.0], abs=1e-3)
+    assert min(zs) >= o1[2] - 3.0 - 1e-6 and max(zs) <= o1[2] + 3.0 + 1e-6, (min(zs), max(zs))
+
+
+def test_an_unreachable_starting_size_is_a_fault():
+    """2000 um can't be reached (910 um at z +3): calibration stops with
+    StartSizeError (the task faults) after the sizing moves, the lens left at
+    the best z, which is inside align_pose +/- z_limit_mm; no calibration
+    move follows."""
+    from app_logic import lens_cell
+    from app_logic.beam_alignment import StartSizeError
+    bench = Bench()
+    cell = _make_cell(bench=bench)
+    ctx = FakeContext({**FAST, "start_beam_diameter_um": 2000.0}, {"held_lens": 1})
+    try:
+        cell["robot"].api.MoveLin(*ROBOT_INIT_VARS["align_pose"])
+        with pytest.raises(StartSizeError, match="2000 \\+/- 30 um not reached.*beyond z_limits_mm"):
+            lens_cell.run_calibration(cell, ctx)
+        moves = [m for m in cell["robot"].api.moves if m[0] == "rel"]
+    finally:
+        _stop_cell(cell)
+    assert bench.lens[2] == pytest.approx(3.0, abs=1e-6)              # best z, at the limit
+    assert all(abs(m[1][0]) < 1e-9 and abs(m[1][1]) < 1e-9 for m in moves), moves   # z only
+    assert len(moves) <= 2, moves                                       # probe + one more
+    assert "lens_calibration" not in ctx.published

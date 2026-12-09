@@ -417,7 +417,7 @@ sequences:
 
   shipment:
     - Set up motion
-    - Park
+    - Move to shipment pose
     - Open gripper
 
   calib:

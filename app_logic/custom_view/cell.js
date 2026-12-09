@@ -114,14 +114,42 @@
 
     // --- Lens position: x / y across the beam -----------------------------------
 
-    function renderXY(trail, pose) {
+    // Lens x / y (mm from the align pose) putting the beam on the centre of the
+    // active area, at lens height z: interpolated in the calibration's
+    // beam_centre_mm ([[x, y, z], ...] over its z range). Null before any
+    // calibration (the dot then stays at the align pose).
+    function beamCentre(cal, z) {
+        const path = cal && Array.isArray(cal.beam_centre_mm) ? cal.beam_centre_mm : null;
+        if (!path || !path.length) return null;
+        if (path.length === 1 || typeof z !== 'number') {
+            const mid = path[Math.floor(path.length / 2)];
+            return [mid[0], mid[1]];
+        }
+        if (z <= path[0][2]) return [path[0][0], path[0][1]];
+        for (let i = 1; i < path.length; i++) {
+            const a = path[i - 1], b = path[i];
+            if (z <= b[2]) {
+                const t = (z - a[2]) / ((b[2] - a[2]) || 1);
+                return [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+            }
+        }
+        const last = path[path.length - 1];
+        return [last[0], last[1]];
+    }
+
+    function renderXY(trail, pose, cal) {
         const svg = $('xy-svg');
         if (!svg) return;
         const S = 180;
         svg.setAttribute('viewBox', `0 0 ${S} ${S}`);
         svg.replaceChildren();
         const atBeam = pose && pose.where === 'beam' && pose.offset_mm;
-        const pts = trail.filter(p => p.where === 'beam' && p.offset_mm).map(p => p.offset_mm);
+        // drawn relative to the beam centre (the red dot, always in the middle):
+        // where the lens puts the beam on the centre of the active area, at the
+        // lens's current z; the align pose until a calibration says
+        const centre = beamCentre(cal, atBeam ? pose.offset_mm[2] : null) || [0, 0];
+        const rel = o => [o[0] - centre[0], o[1] - centre[1]];
+        const pts = trail.filter(p => p.where === 'beam' && p.offset_mm).map(p => rel(p.offset_mm));
         let R = 1;
         pts.forEach(o => { R = Math.max(R, Math.abs(o[0]) * 1.25, Math.abs(o[1]) * 1.25); });
         R = Math.min(10, R <= 1 ? 1 : R <= 2 ? 2 : R <= 3 ? 3 : R <= 5 ? 5 : 10);
@@ -139,11 +167,12 @@
         el('rect', { x: X(-R), y: Y(R), width: 2 * R * sc, height: 2 * R * sc, fill: 'none', stroke: C.border }, svg);
         text(svg, X(R), S - 6, `±${R} mm`, { 'text-anchor': 'end', 'font-size': 12 });
         text(svg, X(-R), m - 6, 'tool frame', { 'font-size': 12 });
-        // the beam axis at the align pose
+        // the beam centre
         const beam = el('g', {}, svg);
-        el('circle', { cx: X(0), cy: Y(0), r: 9, fill: 'rgba(255,90,107,0.18)' }, beam);
-        el('circle', { cx: X(0), cy: Y(0), r: 4, fill: 'rgba(255,90,107,0.55)' }, beam);
-        el('circle', { cx: X(0), cy: Y(0), r: 1.6, fill: C.red }, beam);
+        const bx = X(0), by = Y(0);
+        el('circle', { cx: bx, cy: by, r: 9, fill: 'rgba(255,90,107,0.18)' }, beam);
+        el('circle', { cx: bx, cy: by, r: 4, fill: 'rgba(255,90,107,0.55)' }, beam);
+        el('circle', { cx: bx, cy: by, r: 1.6, fill: C.red }, beam);
         // trail, fading
         if (pts.length > 1) {
             const d = pts.map((o, i) => `${i ? 'L' : 'M'} ${X(o[0]).toFixed(1)} ${Y(o[1]).toFixed(1)}`).join(' ');
@@ -151,7 +180,7 @@
                 'stroke-linejoin': 'round' }, svg);
         }
         if (atBeam) {
-            const [x, y] = pose.offset_mm;
+            const [x, y] = rel(pose.offset_mm);
             const lx = X(Math.max(-R, Math.min(R, x)));
             const ly = Y(Math.max(-R, Math.min(R, y)));
             el('circle', { cx: lx, cy: ly, r: 11, fill: 'rgba(93,239,191,0.16)', stroke: C.accent, 'stroke-width': 2 }, svg);
@@ -260,7 +289,7 @@
         const trail = (state.channels.lens_pose || []).filter(([t]) => t >= since).map(([, v]) => v);
 
         renderMount(pose);
-        renderXY(trail, pose);
+        renderXY(trail, pose, cal);
         renderZ(trail, pose, cal, geometry, beam, tgt);
     }
 

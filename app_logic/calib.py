@@ -4,7 +4,7 @@ Logs the camera/processing delay, the x/y map (how the beam moves per mm of
 lens) and the focus curve, and the beam diameters reachable within
 z_limit_mm: keep target_min/max_radius_um (config.yaml, analysis_params)
 inside that range. PROD recalibrates every lens anyway; this is for setting
-up a new lens type. The lens ends where it started.
+up a new lens type. The lens ends with the beam centred in the active area.
 """
 
 from typing import Dict

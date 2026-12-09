@@ -77,6 +77,7 @@ calibration (models keep improving); align(get_data, robot, cfg) on its own
 calibrates first.
 """
 
+import dataclasses
 import json
 import os
 import time
@@ -88,6 +89,14 @@ import numpy as np
 
 class AlignAborted(RuntimeError):
     """Raised as soon as should_abort() returns True: no further lens move is sent."""
+
+
+class BeamClipped(RuntimeError):
+    """A calibration measurement found no beam, or one clipped by the active area."""
+
+
+class StartSizeError(RuntimeError):
+    """The starting beam diameter (start_d_um) could not be reached."""
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +111,28 @@ class AlignConfig:
     cal_step_mm: float = 0.5        # x/y calibration move: big enough for the beam to move
                                     # well beyond measurement noise, small enough to stay
                                     # inside the active area
+    cal_retries: int = 3            # a calibration move that loses / clips the beam is
+                                    # redone this many times, each cal_retry_shrink x smaller
+    cal_retry_shrink: float = 0.5
     cal_frames: int = 5             # settled frames averaged per calibration measurement
+    start_d_um: Optional[float] = None   # after centring, move the lens in z until the beam
+                                    # diameter is within start_d_tolerance_um of this
+                                    # (None / 0: off); calibration then starts there
+    start_d_tolerance_um: float = 30.0
+    sized_z_limits_mm: Optional[tuple] = None   # once the starting size is reached, z
+                                    # stays within the SIZED pose + this range (None:
+                                    # z_limits_mm); not reached: z_limits_mm as given
+    start_z_probe_mm: float = 1.0   # ... first z move, to learn how the diameter changes
+    start_max_moves: int = 6        # ... moves after the probe
+    center_first: bool = True       # first move the lens in x/y until the beam is near the
+                                    # centre of the active area (a beam near the edge gets
+                                    # clipped by calibration's test moves)
+    center_tolerance: float = 0.1   # ... within this fraction of the active area's smaller
+                                    # side of its centre
+    center_max_moves: int = 6       # ... in at most this many moves (after 2 probe moves)
+    center_max_mm: float = 5.0      # ... never more than this far (x/y) from the start
+    center_delay_s: float = 1.0     # camera delay assumed while centring (it is measured
+                                    # only afterwards); rig ~0.5 s
     recheck_tolerance: float = 0.05 # recalibrate x/y if the saved calibration predicts the
                                     # delay test move worse than this (fraction)
     match_size: bool = True         # also drive z to match the target diameter
@@ -567,6 +597,7 @@ class Lens:
     def __init__(self, robot, should_abort: Optional[Callable[[], bool]] = None):
         self.robot = robot
         self.p = np.zeros(3)
+        self.origin = np.zeros(3)    # where p = 0 is, from where the lens started (centring)
         self.should_abort = should_abort
 
     def move(self, d):
@@ -578,6 +609,192 @@ class Lens:
 
     def go(self, p):
         self.move(np.asarray(p, float) - self.p)
+
+
+def _area_centre(d: dict):
+    """(centre of the active area in um, full frame; its smaller side in um), or None."""
+    if not d.get("area_px") or not d.get("x_px") or d.get("x_um") is None:
+        return None
+    um_per_px = d["x_um"] / d["x_px"]
+    x0, y0, w, h = (float(v) * um_per_px for v in d["area_px"])
+    return np.array([x0 + w / 2, y0 + h / 2]), min(w, h)
+
+
+def _center_beam(reader: ResultReader, lens: Lens, cfg: AlignConfig, log=print) -> None:
+    """Move the lens in x/y (z unchanged) until the beam is within
+    center_tolerance of the active area's centre, so calibration's test moves
+    don't push it off the edge. Nothing is known yet: two probe moves of
+    cal_step_mm (x, then y; the other way if the beam is lost) give a rough
+    x/y map, then moves toward the centre, the map corrected after each one
+    (Broyden). Clipped beams are used (their centre is still roughly right).
+    Gives up with a warning (no error) if the map is unusable; calibration
+    then reports clipping as before."""
+    if not cfg.center_first:
+        return
+    saved_delay = reader.delay_s
+    reader.delay_s = max(reader.delay_s, cfg.center_delay_s)   # not measured yet
+    start = lens.p.copy()
+    try:
+        cur = reader.settle(cfg.cal_frames)
+        if not cur.found:
+            raise RuntimeError("centring: no beam found (start with the beam on the camera)")
+        geo = _area_centre(cur.data)
+        if geo is None:
+            return
+        centre, side = geo
+        tol = cfg.center_tolerance * side
+        off0 = float(np.hypot(*(centre - cur.xy)))
+        if off0 <= tol and not cur.clipped:
+            log(f"beam {off0:.0f} um from the centre of the active area: no centring needed")
+            return
+        # probe moves: a rough x/y map (um of beam per mm of lens)
+        J = np.zeros((2, 2))
+        for i in (0, 1):
+            step = np.zeros(3)
+            step[i] = cfg.cal_step_mm
+            lens.move(step)
+            m = reader.settle(cfg.cal_frames)
+            if not m.found:                              # wrong way: try the other one
+                lens.move(-2 * step)
+                step = -step
+                m = reader.settle(cfg.cal_frames)
+                if not m.found:
+                    lens.move(-step)
+                    log("  WARNING centring: beam lost on both probe moves; not centred")
+                    return
+            J[:, i] = (m.xy - cur.xy) / step[i]
+            cur = m
+        moves = 0
+        for _ in range(cfg.center_max_moves):
+            err = centre - cur.xy
+            if np.hypot(*err) <= tol and not cur.clipped:
+                break
+            if min(np.hypot(*J[:, 0]), np.hypot(*J[:, 1])) * cfg.cal_step_mm \
+                    < 3 * cfg.stable_um or np.linalg.cond(J) > 20:
+                log("  WARNING centring: the beam barely responds to x/y probe moves; "
+                    "not centred (increase cal_step_mm?)")
+                break
+            dxy = np.linalg.solve(J, err)
+            n = float(np.hypot(*dxy))
+            if n > cfg.max_step_mm:
+                dxy *= cfg.max_step_mm / n
+            # never further than center_max_mm from where the lens started
+            goal = lens.p[:2] + dxy
+            off = goal - start[:2]
+            if np.hypot(*off) > cfg.center_max_mm:
+                goal = start[:2] + off * cfg.center_max_mm / np.hypot(*off)
+                dxy = goal - lens.p[:2]
+            if np.hypot(*dxy) < 1e-3:
+                log(f"  WARNING centring: stopped at the {cfg.center_max_mm:.1f} mm limit "
+                    f"(center_max_mm)")
+                break
+            lens.move([dxy[0], dxy[1], 0.0])
+            moves += 1
+            m = reader.settle(cfg.cal_frames)
+            if not m.found:
+                lens.move([-dxy[0], -dxy[1], 0.0])
+                log("  WARNING centring: beam lost on a centring move; moved back")
+                break
+            dy = m.xy - cur.xy                           # Broyden update of the map
+            J = J + np.outer(dy - J @ dxy, dxy) / float(dxy @ dxy)
+            cur = m
+        d = lens.p - start
+        log(f"beam centred: lens moved x {d[0]:+.3f} y {d[1]:+.3f} mm in {moves + 2} moves; "
+            f"beam {off0:.0f} -> {np.hypot(*(centre - cur.xy)):.0f} um from the centre of "
+            f"the active area" + (" (still clipped)" if cur.clipped else ""))
+    finally:
+        reader.delay_s = saved_delay
+        lens.origin = lens.origin + lens.p
+        lens.p = np.zeros(3)        # calibration (and its z limits) start from here
+
+
+def _size_beam(reader: ResultReader, lens: Lens, cfg: AlignConfig, log=print) -> tuple:
+    """Move the lens in z (within cfg.z_limits_mm, relative to the current
+    position) until the beam diameter is within start_d_tolerance_um of
+    start_d_um. Nothing is known about focus yet: a probe move of
+    start_z_probe_mm gives the diameter change per mm, then secant steps
+    (the slope only updated when it keeps its sign: near focus it flips).
+    Ends at the best z measured; warns (no error) if it can't get there.
+    Returns (z move made in mm, True if sizing was on); lens positions then
+    start from there. StartSizeError if the diameter can't be brought within
+    tolerance (the lens is left at the best z measured, inside z_limits_mm)."""
+    if not cfg.start_d_um or cfg.start_d_um <= 0:
+        return 0.0, False
+    goal, tol = float(cfg.start_d_um), float(cfg.start_d_tolerance_um)
+    zmin, zmax = cfg.z_limits_mm
+    saved_delay = reader.delay_s
+    reader.delay_s = max(reader.delay_s, cfg.center_delay_s)   # not measured yet
+    start = lens.p.copy()
+
+    def usable(m):
+        return m.found and m.settled and not m.clipped and m.d is not None
+
+    def go_z(z):
+        lens.go([lens.p[0], lens.p[1], z])
+        return reader.settle(cfg.cal_frames)
+
+    try:
+        cur = reader.settle(cfg.cal_frames)
+        if not usable(cur):
+            raise StartSizeError(f"starting beam size: no steady unclipped beam to measure "
+                                 f"(target {goal:.0f} um)")
+        d0 = cur.d
+        if abs(d0 - goal) <= tol:
+            log(f"beam diameter {d0:.0f} um (target {goal:.0f} +/- {tol:.0f}): no z change needed")
+            return 0.0, True
+        z0 = float(start[2])
+        probe = cfg.start_z_probe_mm
+        zp = z0 + probe if z0 + probe <= zmax else z0 - probe
+        zp = float(np.clip(zp, zmin, zmax))
+        if abs(zp - z0) < 1e-3:
+            raise StartSizeError("starting beam size: no room within z_limits_mm for a "
+                                 "z probe move")
+        m = go_z(zp)
+        if not usable(m):
+            go_z(z0)
+            raise StartSizeError(f"starting beam size: beam lost / clipped on the z probe "
+                                 f"move (diameter {d0:.0f} um, target {goal:.0f} um)")
+        pts = [(z0, d0), (zp, m.d)]
+        slope = (m.d - d0) / (zp - z0)
+        moves = 1
+        why = f"not reached in {cfg.start_max_moves} moves (start_max_moves)"
+        for _ in range(cfg.start_max_moves):
+            zc, dc = pts[-1]
+            if abs(dc - goal) <= tol:
+                break
+            if abs(slope) < 5.0:
+                why = f"the diameter barely changes with z ({slope:+.1f} um/mm)"
+                break
+            dz = float(np.clip((goal - dc) / slope, -cfg.max_dz_mm, cfg.max_dz_mm))
+            znew = float(np.clip(zc + dz, zmin, zmax))
+            if abs(znew - zc) < 1e-3:
+                why = "it needs z beyond z_limits_mm"
+                break
+            m = go_z(znew)
+            moves += 1
+            if not usable(m):
+                why = "the beam was lost / clipped on the way"
+                break
+            s = (m.d - dc) / (znew - zc)
+            if abs(s) >= 5.0 and np.sign(s) == np.sign(slope):
+                slope = s
+            pts.append((znew, m.d))
+        zb, db = min(pts, key=lambda q: abs(q[1] - goal))
+        if abs(lens.p[2] - zb) > 1e-6:
+            go_z(zb)
+            moves += 1
+        if abs(db - goal) > tol:
+            raise StartSizeError(
+                f"starting beam size: {goal:.0f} +/- {tol:.0f} um not reached: {why}; best "
+                f"{db:.0f} um at z {zb - z0:+.3f} mm (started at {d0:.0f} um). Check the lens "
+                f"/ start_beam_diameter_um / align_pose z")
+        log(f"beam sized: lens z {zb - z0:+.3f} mm in {moves} moves; diameter "
+            f"{d0:.0f} -> {db:.0f} um (target {goal:.0f} +/- {tol:.0f})")
+        return float(zb - z0), True
+    finally:
+        reader.delay_s = saved_delay
+        lens.origin = lens.origin + lens.p
+        lens.p = np.zeros(3)        # calibration (and its z limits) start from here
 
 
 def _measure_delay(reader: ResultReader, lens: Lens, cfg: AlignConfig, log=print):
@@ -628,17 +845,30 @@ def _measure_delay(reader: ResultReader, lens: Lens, cfg: AlignConfig, log=print
     return delay, final - base.xy
 
 
-def _xy_points(reader: ResultReader, lens: Lens, cfg: AlignConfig, chain: "Chain"):
+def _xy_points(reader: ResultReader, lens: Lens, cfg: AlignConfig, chain: "Chain",
+               log=print):
     """Measure the beam at the current lens position and at +/- cal_step_mm
-    along x and y; lens returned. Pairs go into the model (not refitted)."""
+    along x and y; lens returned. Pairs go into the model (not refitted).
+    A step that loses or clips the beam is redone smaller (cal_retries times,
+    cal_retry_shrink each); BeamClipped if the beam is already lost / clipped
+    at the current position, or still is at the smallest step."""
     base = lens.p.copy()
-    for d in ([0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]):
-        lens.go(base + cfg.cal_step_mm * np.array(d, float))
-        m = reader.settle(cfg.cal_frames)
+    for name, d in (("", (0, 0, 0)), ("+x", (1, 0, 0)), ("-x", (-1, 0, 0)),
+                    ("+y", (0, 1, 0)), ("-y", (0, -1, 0))):
+        step = cfg.cal_step_mm
+        retries = max(0, cfg.cal_retries) if name else 0
+        for attempt in range(retries + 1):
+            lens.go(base + step * np.array(d, float))
+            m = reader.settle(cfg.cal_frames)
+            if (m.found and not m.clipped) or attempt == retries:
+                break
+            step *= cfg.cal_retry_shrink
+            log(f"  x/y calibration: beam {'clipped' if m.found else 'lost'} at {name}: "
+                f"redoing the step smaller ({step:.3f} mm)")
         if not m.found or m.clipped:
             lens.go(base)
-            raise RuntimeError("x/y calibration: beam lost or clipped (reduce cal_step_mm, "
-                               "or start with the beam inside the active area)")
+            raise BeamClipped("x/y calibration: beam lost or clipped (reduce cal_step_mm, "
+                              "or start with the beam inside the active area)")
         if not m.settled:
             lens.go(base)
             raise RuntimeError("x/y calibration: the beam never held steady (vibration?): "
@@ -769,8 +999,10 @@ def calibrate(get_data: Callable[[], dict], robot, cfg: Optional[AlignConfig] = 
               log: Callable[[str], None] = print,
               should_abort: Optional[Callable[[], bool]] = None) -> Calibration:
     """Measure how the beam responds to lens moves; returns a Calibration
-    for align(). Targets can be on or off (only the beam is used). The lens
-    ends where it started.
+    for align(). Targets can be on or off (only the beam is used). First
+    moves the lens in x/y to bring the beam near the centre of the active
+    area (center_first); the lens ends there, and lens positions (z limits
+    included) are relative to it.
 
     get_data : returns the latest analysis data dict.
     robot    : object with move_relative(dx_mm, dy_mm, dz_mm), blocking.
@@ -786,6 +1018,15 @@ def calibrate(get_data: Callable[[], dict], robot, cfg: Optional[AlignConfig] = 
     lens = Lens(robot, should_abort)
     model = LensModel(cfg.learn_memory)
     chain = Chain(model)
+    _center_beam(reader, lens, cfg, log)
+    dz, sized = _size_beam(reader, lens, cfg, log)
+    if sized:                                            # (not reached: StartSizeError)
+        # the starting size was reached: the z limits are taken around this pose
+        zmin, zmax = cfg.sized_z_limits_mm or cfg.z_limits_mm
+        log(f"z limits around the sized pose: {zmin:+.2f} to {zmax:+.2f} mm")
+        cfg = dataclasses.replace(cfg, z_limits_mm=(zmin, zmax))
+    if dz:
+        _center_beam(reader, lens, cfg, log)             # a z move shifts the beam a little
     reader.delay_s, test_shift = _measure_delay(reader, lens, cfg, log)
     cal_path = os.path.abspath(cfg.lateral_cal_file) if cfg.lateral_cal_file else None
     if cal_path:
@@ -801,7 +1042,7 @@ def calibrate(get_data: Callable[[], dict], robot, cfg: Optional[AlignConfig] = 
         if not saved:
             log(f"{cal_path} is from an older version: recalibrating")
     if not saved:
-        _xy_points(reader, lens, cfg, chain)             # x/y map at the start z
+        _xy_points(reader, lens, cfg, chain, log)        # x/y map at the start z
         _xy_span_points(reader, lens, cfg, chain, model, log)
     focus, side = None, 1
     if cfg.match_size:
@@ -819,7 +1060,7 @@ def calibrate(get_data: Callable[[], dict], robot, cfg: Optional[AlignConfig] = 
                 saved = False
                 model.theta0 = np.zeros((2, 6))
                 model.lam = LensModel(cfg.learn_memory).lam
-                _xy_points(reader, lens, cfg, chain)
+                _xy_points(reader, lens, cfg, chain, log)
     if not saved:
         if focus is not None:
             # x/y maps near both ends of the z range alignment uses: how the
@@ -828,8 +1069,20 @@ def calibrate(get_data: Callable[[], dict], robot, cfg: Optional[AlignConfig] = 
             ends = [float(np.clip(0.8 * z, zmin, zmax)) for z in zs]
             for z2 in [z for z in ends if abs(z) >= 0.1] or [float(np.clip(
                     0.6 * side * (cfg.z_scan_mm or 1.0), zmin, zmax))]:
-                lens.go([0.0, 0.0, z2])
-                _xy_points(reader, lens, cfg, chain)
+                # beam clipped there (bigger / shifted): the same map, closer to z = 0
+                for attempt in range(max(0, cfg.cal_retries) + 1):
+                    lens.go([0.0, 0.0, z2])
+                    try:
+                        _xy_points(reader, lens, cfg, chain, log)
+                        break
+                    except BeamClipped:
+                        if attempt == cfg.cal_retries or abs(z2 * cfg.cal_retry_shrink) < 0.1:
+                            log(f"  WARNING x/y calibration: beam lost or clipped near "
+                                f"z {z2:+.2f} mm: no x/y map at that end")
+                            break
+                        z2 *= cfg.cal_retry_shrink
+                        log(f"  x/y calibration: beam lost or clipped at this z: redoing "
+                            f"the map at z {z2:+.2f} mm")
             lens.go([0.0, 0.0, 0.0])
         model.fit()
         if cal_path:

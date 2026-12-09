@@ -44,13 +44,13 @@ All in `app_logic/` (the repo's default workspace):
 |---|---|
 | `beam_analysis.py` | The device's analysis: finds the beam, fits its edge, generates target circles, draws the display. |
 | `beam_alignment.py` | `calibrate()` then `align()`, reading only the data dict and driving the robot. `should_abort` / `should_stop` hooks (see below). |
-| `lens_cell.py` | Shared helpers: params, robot-variable poses (`load_robot_vars`: `StartProgram("init")` + `WaitIdle`, then `robot.api.variables.<name>` for `trf`, `slot1_pose` (gripper DOWN on slot 1), `slot1_pose_up` (above slot 1), `slot_pitch` (a POSE offset per slot, any direction), `align_pose`, `park_pose` (unset = above slot 1); run by every `setup_motion`), `pick` (opens the gripper first only if it is not already open: `gripper.api.position()` within 2 % of `open_position`) / `place` (keep `held_lens`), `park`, `go_to_beam`, `run_calibration`, `run_alignment` (targets off -> calibrate -> targets on -> align -> targets off). Every robot move checks `context.abort_requested()`. |
-| `prod.py` | One lens per cycle: Pick lens -> Move to beam -> Calibrate -> Align -> Return lens; `next_slot` advances 1..`n_slots`. Refuses to start while `held_lens != 0`. `stopped_because` "beam lost" / "target timed out" only warn (lens still returned). |
+| `lens_cell.py` | Shared helpers: params, robot-variable poses (`load_robot_vars`: `StartProgram("init")` + `WaitIdle`, then `robot.api.variables.<name>` for `trf`, `slot1_pose` (gripper DOWN on slot 1), `slot1_pose_up` (above slot 1), `slot_pitch` (a POSE offset per slot, any direction), `slot_sideways_dist` (optional POSE offset: `pick` comes down at slot - offset and slides onto the lens before closing; `place` opens at the slot and slides back by -offset before going up; unset / zero = straight down/up), `align_pose`, `park_pose` (unset = above slot 1), `shipment` (SHIPMENT position in JOINT angles; optional for the other tasks, SHIPMENT faults if unset); run by every `setup_motion`), `pick` (opens the gripper first only if it is not already open: `gripper.api.position()` within 2 % of `open_position`) / `place` (keep `held_lens`), `park`, `go_to_beam`, `run_calibration`, `run_alignment` (targets off -> calibrate -> targets on -> align -> targets off). Every robot move checks `context.abort_requested()`. |
+| `prod.py` | One lens per cycle: Pick lens -> Move to beam -> Calibrate -> Align -> Return lens; `next_slot` advances 1..`n_slots`. Refuses to start while `held_lens != 0`. `stopped_because` "beam lost" / "target timed out" only warn (lens still returned). If a calibration recentred the beam, later cycles of the SAME run go to that centred pose instead of `align_pose` (`go_to_beam(use_centred=True)`, `lens_cell._centred_start`, keyed on the running task; other tasks and new runs use `align_pose`). |
 | `home.py` | Hide targets, set TRF/speeds, park (straight up to park z first if lower). Does NOT return a held lens; warns. |
 | `calib.py` | CALIBRATION: calibrate the held lens only; logs reachable diameters. |
-| `shipment.py` | Park; open the gripper only if no lens is held. |
+| `shipment.py` | Park (straight up if lower, then `park_pose`), then `MoveJoints` to the robot variable `shipment` (joint angles; `lens_cell.go_to_shipment`); open the gripper only if no lens is held. |
 | `manual_actions.py` | Inspect once, Pick up (`next_slot`), Drop off (`held_lens`), Align once (lens stays held), Skip / Reset / Show / Hide targets. |
-| `custom_view/` | /view/ page: processed feed + **Lens mount** (slots, held / next lens; from `/api/context`) + **Lens position** (x/y across the beam with a 12 s trail, z vs beam diameter on the lens's focus curve with limits / focus / target size). `__init__.py`: source `lens_pose` (cached `GetRtTargetCartPos`, 15 Hz) -> `lens_location()` = offset from `align_pose` in its own (tool) frame + where ("beam" / "slot" / "moving"). Task code publishes `cell_geometry` (`lens_cell.publish_geometry`, in `setup_motion`: exists once a task ran after INITIALIZE) and `lens_calibration` (after `calibrate`). `cell.js` draws plain SVG. |
+| `custom_view/` | /view/ page: processed feed + **Lens mount** (slots, held / next lens; from `/api/context`) + **Lens position** (x/y across the beam with a 12 s trail, z vs beam diameter on the lens's focus curve with limits / focus / target size). `__init__.py`: source `lens_pose` (cached `GetRtTargetCartPos`, 15 Hz) -> `lens_location()` = offset from `align_pose` in its own (tool) frame + where ("beam" / "slot" / "moving"). Task code publishes `cell_geometry` (`lens_cell.publish_geometry`, in `setup_motion`: exists once a task ran after INITIALIZE) and `lens_calibration` (after `calibrate`; its `beam_centre_mm` = [[x, y, z], ...] lens offsets from `align_pose` that put the beam on the active area's centre, from the lens model, drawn as the x/y panel's red dot at the lens's z, which is always the panel's centre (lens and trail drawn relative to it); `Lens.origin` = the centring move, since calibration's p = 0 is the centred pose). `cell.js` draws plain SVG. |
 | `config.yaml`, `context.yaml` | Devices + manual actions + sequences; speeds, `n_slots`, gripper waits, alignment settings; variables `held_lens` (0 = none), `next_slot`, `lenses_aligned`, `targets_completed`. |
 
 `tests/test_lens_demo.py` runs the workspace against a simulated bench (rendered
@@ -184,13 +184,41 @@ move the lens between `calibrate()` and `align()`**: lens position is tracked
 from where calibration started (z limits are relative to it).
 
 **calibrate()**
+0. Centring (`center_first`, default on): if the beam is clipped or more than
+   `center_tolerance` (0.1) of the active area's smaller side from its centre,
+   two probe moves of `cal_step_mm` (x, y; reversed if the beam is lost) give
+   a rough x/y map, then up to `center_max_moves` x/y moves (Broyden-updated
+   map, capped by `max_step_mm` and `center_max_mm` from the start) bring it
+   to the centre. z untouched. Assumes `center_delay_s` (1 s) of camera delay
+   (not measured yet). Lens positions (z limits too) are relative to the
+   CENTRED pose, and the lens ends there, not where it started. Fails only if
+   no beam is found at all; an unusable map only warns.
+0b. Starting size (`start_d_um`, workspace param `start_beam_diameter_um`, 0 = off;
+   `start_beam_tolerance_um`): if the beam diameter is off, a z probe move
+   (`start_z_probe_mm`) then secant z moves (<= `start_max_moves`) bring it within
+   tolerance, searching inside `z_limits_mm` (align_pose-based); ends at the best z
+   measured. Lens positions then start there (`Lens.origin` += the move). REACHED
+   (also "no change needed"): z limits = `sized_z_limits_mm` (workspace: +/-
+   `z_limit_mm`) around the sized pose (user's choice: targets are sized for a
+   range around the starting size; worst case 2 x z_limit_mm from align_pose).
+   NOT reached (unreachable, no steady beam, beam lost / clipped, diameter not
+   changing with z): `StartSizeError` -> the task FAULTS, lens left at the best z
+   (inside the align_pose-based limits), still in the gripper. Then centring runs
+   again.
+   `lens_cell.run_calibration` also shifts z limits when the start pose isn't at
+   align_pose z, so `z_limit_mm` is always about align_pose; `run_alignment` passes
+   the calibration's limits to `align()`; `lens_calibration` z values are published
+   from align_pose. PROD reuses the sized pose like the centred one.
 1. Delay measurement: one test move of `cal_step_mm` in x; time from the
    robot reporting done until results show the beam settled = camera +
    processing delay (printed with the fps).
 2. x/y map at the start z (5 settled points, +/- `cal_step_mm`), then the
    beam sent to the 4 corners of +/- `cal_span` (0.3) of the active area
    (the x/y response isn't perfectly linear: measure it at the scale of real
-   moves), unless a valid saved file.
+   moves), unless a valid saved file. A +/- step that loses or clips the beam is
+   redone `cal_retry_shrink` (0.5) x smaller, up to `cal_retries` (3) times, before
+   `BeamClipped`; a z-end map (step 4) whose start is clipped is redone nearer z = 0
+   the same way, then skipped with a WARNING.
 3. z scan over the WHOLE `z_limits_mm` range (`z_scan_mm` None / workspace
    param 0; `z_steps` 11): focus curve and the z-coupled sideways shift.
 4. x/y maps at 0.8 x both ends of the z range (how sensitivity changes

@@ -4,6 +4,10 @@ Pick the lens from ``next_slot`` -> into the beam -> calibrate (how the beam
 moves with the lens, focus curve) -> align it onto ``n_targets`` target
 circles -> put it back -> ``next_slot`` advances (1 -> n_slots -> 1).
 
+If a calibration had to recentre the beam, the rest of the run's lenses go to
+that centred pose instead of align_pose (no recentring each cycle); a new PROD
+run starts from align_pose again.
+
 STOP ends the alignment between two moves, then the cycle still puts the lens
 back. ABORT stops at once and leaves the lens in the gripper (held_lens):
 HOME parks, "Drop off" puts it back.
@@ -35,7 +39,8 @@ def prod_cycle(devices: Dict[str, Device], context: AppContext):
     with context.step("Pick lens"):
         cell.pick(devices, context, slot)
     with context.step("Move to beam"):
-        cell.go_to_beam(devices, context)
+        # align_pose, or where an earlier cycle's calibration centred the beam
+        cell.go_to_beam(devices, context, use_centred=True)
 
     # opens the "Calibrate" and "Align" steps
     summary = cell.run_alignment(devices, context)

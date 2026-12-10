@@ -5,7 +5,7 @@ The bench renders a hard-edged beam disc whose centre follows the lens x/y
 Frames go through the REAL beam_analysis.analyze (edge fit, targets), loaded
 the way the cv_process device loads it, so enable_targets() from task code
 must reach the same module. The robot and gripper are fakes that record moves.
-"""
+""" 
 
 import contextlib
 import logging
@@ -119,9 +119,12 @@ class FakeRobotApi:
         self.moves = []                       # ("lin", pose) / ("rel", (dx, dy, dz))
         self.pose = [0.0] * 6
         self.vel = 25.0                       # mm/s: relative moves take time, as on the robot
+        self.acc = 25.0
+        self.speeds = []                      # (kind, vel, acc) of every move, as moves
 
     def MoveLin(self, *p):
         self.moves.append(("lin", list(p)))
+        self.speeds.append(("lin", self.vel, self.acc))
         self.pose = list(p)
         # near align_pose the lens lands where the pose says (bench.align_offset
         # at align_pose, tool frame); elsewhere (slots) it doesn't matter
@@ -133,6 +136,7 @@ class FakeRobotApi:
 
     def MoveLinRelTrf(self, dx, dy, dz, *_):
         self.moves.append(("rel", (dx, dy, dz)))
+        self.speeds.append(("rel", self.vel, self.acc))
         d = np.array([dx, dy, dz], float)
         with self.bench.lock:
             start = self.bench.lens.copy()
@@ -159,7 +163,7 @@ class FakeRobotApi:
 
     def SetTrf(self, *a): pass
     def SetCartLinVel(self, v): self.vel = float(v)
-    def SetCartAcc(self, v): pass
+    def SetCartAcc(self, v): self.acc = float(v)
     def WaitIdle(self, *a, **k): pass
 
 
@@ -379,6 +383,21 @@ def test_prod_cycle_aligns_one_lens_and_puts_it_back(cell):
     cell["vision"].wait_for_result()
     cell["vision"].wait_for_result()
     assert cell["vision"].last_result()["data"]["target"]["enabled"] is False
+
+
+def test_transfers_and_moves_in_front_of_the_camera_use_their_own_speeds(cell):
+    """cart_lin_vel / cart_acc: pick, to the beam, place. beam_lin_vel /
+    beam_acc: every calibration / alignment move (the relative ones)."""
+    from app_logic.prod import prod_cycle
+    ctx = FakeContext({**FAST, "cart_lin_vel": 60.0, "cart_acc": 40.0,
+                       "beam_lin_vel": 20.0, "beam_acc": 10.0})
+    prod_cycle(cell, ctx)
+    speeds = cell["robot"].api.speeds
+    lin = {(v, a) for k, v, a in speeds if k == "lin"}
+    rel = {(v, a) for k, v, a in speeds if k == "rel"}
+    assert lin == {(60.0, 40.0)}, lin
+    assert rel == {(20.0, 10.0)}, rel
+    assert ctx.published["alignment"]["targets"] == 2
 
 
 def test_prod_refuses_while_a_lens_is_held(cell):
@@ -836,3 +855,57 @@ def test_an_unreachable_starting_size_is_a_fault():
     assert all(abs(m[1][0]) < 1e-9 and abs(m[1][1]) < 1e-9 for m in moves), moves   # z only
     assert len(moves) <= 2, moves                                       # probe + one more
     assert "lens_calibration" not in ctx.published
+
+
+def test_prod_returns_and_skips_a_slot_without_a_lens(monkeypatch):
+    """Slot 1 holds no lens: the raw laser (1600 um, over no_lens_diameter_um)
+    reaches the camera. PROD sends no calibration move, puts the "lens" back
+    (gripper opened), skips slot 1 for the rest of the run and goes on; the
+    next time round it goes from slot 3 to slot 2. A new run tries slot 1 again."""
+    from app_logic import lens_cell
+    from app_logic.prod import prod_cycle
+
+    class NoLensBench(Bench):
+        empty = False
+
+        def frame(self):
+            self.d0, self.k = (1600.0, 0.0) if self.empty else (D0_UM, K_UM_PER_MM)
+            return super().frame()
+
+    bench = NoLensBench()
+    picked = []
+    real_pick = lens_cell.pick
+
+    def pick(devices, context, slot):
+        picked.append(slot)
+        bench.empty = slot == 1
+        return real_pick(devices, context, slot)
+
+    monkeypatch.setattr(lens_cell, "pick", pick)
+    cell = _make_cell(bench=bench)
+    ctx = FakeContext({**FAST, "n_slots": 3, "n_targets": 1})
+    try:
+        prod_cycle(cell, ctx)
+        rel_after_first = [m for m in cell["robot"].api.moves if m[0] == "rel"]
+        releases_after_first = cell["gripper"].calls.count("release")
+        assert ctx.variables["held_lens"] == 0 and ctx.variables["next_slot"] == 2
+        assert ctx.variables["lenses_aligned"] == 0
+        for _ in range(3):
+            prod_cycle(cell, ctx)
+        assert lens_cell.next_unskipped_slot(FakeContext({"n_slots": 3})) == 1   # new run
+    finally:
+        _stop_cell(cell)
+    assert rel_after_first == []                     # no calibration move without a lens
+    assert releases_after_first >= 1                 # the "lens" was put back
+    assert picked == [1, 2, 3, 2], picked
+    assert ctx.variables["lenses_aligned"] == 3
+    assert ctx.variables["next_slot"] == 3
+
+
+def test_every_slot_empty_is_a_fault():
+    from app_logic import lens_cell
+    ctx = FakeContext({"n_slots": 2})
+    lens_cell.skip_slot(ctx, 1)
+    lens_cell.skip_slot(ctx, 2)
+    with pytest.raises(lens_cell.CellError, match="no lens found in any of the 2 slots"):
+        lens_cell.next_unskipped_slot(ctx)

@@ -11,7 +11,8 @@ trf, slot1_pose (gripper down on the lens in slot 1), slot1_pose_up (above
 slot 1, approach / retreat), slot_pitch
 (pose offset from one slot to the next), slot_sideways_dist (the horizontal
 slide into / out of the lens at the slot, see pick() / place()), align_pose,
-park_pose. Speeds and
+park_pose. Speeds (cart_lin_vel / cart_acc for transfers, beam_lin_vel /
+beam_acc for the moves in front of the camera, see set_speed()) and
 alignment settings are params in context.yaml (Variables tab). Two
 persistent variables track the lenses:
 
@@ -51,8 +52,10 @@ VISION = "vision"
 # Defaults (the same values are declared in context.yaml; these apply when the
 # context file is missing an entry).
 DEFAULTS = {
-    "cart_lin_vel": 25.0,
+    "cart_lin_vel": 25.0,      # transfers: pick, place, to the beam, park
     "cart_acc": 25.0,
+    "beam_lin_vel": 25.0,      # in front of the camera: calibration, alignment, logo
+    "beam_acc": 25.0,
     "n_slots": 4,
     "gripper_open_wait_s": 5.0,
     "gripper_close_wait_s": 2.0,
@@ -65,6 +68,7 @@ DEFAULTS = {
     "target_timeout_s": 120.0,
     "start_beam_diameter_um": 0.0,
     "start_beam_tolerance_um": 30.0,
+    "no_lens_diameter_um": 1250.0,
     "draw_logo": True,
     "logo_width_frac": 0.6,
     "logo_spot_um": 0.0,
@@ -87,6 +91,13 @@ LOGO_STROKE = 0.1458
 
 class CellError(RuntimeError):
     """A cell state that forbids the action (e.g. no lens in the gripper)."""
+
+
+class NoLensError(CellError):
+    """The beam at the start of calibration is larger than no_lens_diameter_um:
+    the raw laser reaches the camera, so no lens is in the beam (empty slot,
+    lens dropped / not gripped). PROD returns the "lens" and skips that slot
+    for the rest of the run; other tasks fault."""
 
 
 # ---------------------------------------------------------------------------
@@ -221,15 +232,31 @@ def check_abort(context) -> None:
         raise AlignAborted("aborted")
 
 
+SPEEDS = {
+    # transfers (pick, place, to the beam, park, shipment)
+    "transfer": ("cart_lin_vel", "cart_acc"),
+    # in front of the camera (calibration, alignment, logo)
+    "beam": ("beam_lin_vel", "beam_acc"),
+}
+
+
+def set_speed(devices: Dict, context, kind: str) -> None:
+    """Cartesian speed and acceleration for *kind* of move ("transfer" or "beam")."""
+    vel, acc = SPEEDS[kind]
+    robot = devices[ROBOT]
+    robot.api.SetCartLinVel(float(param(context, vel)))
+    robot.api.SetCartAcc(float(param(context, acc)))
+
+
 def setup_motion(devices: Dict, context) -> None:
-    """Tool frame and Cartesian speed used by every move of this cell."""
+    """Tool frame and transfer speed, set before the cell's transfer moves
+    (calibration / alignment switch to the beam speed, set_speed)."""
     robot = devices[ROBOT]
     check_abort(context)
     load_robot_vars(devices)
     publish_geometry(devices, context)
     robot.api.SetTrf(*robot_var(devices, "trf"))
-    robot.api.SetCartLinVel(float(param(context, "cart_lin_vel")))
-    robot.api.SetCartAcc(float(param(context, "cart_acc")))
+    set_speed(devices, context, "transfer")
     robot.api.WaitIdle()
 
 
@@ -517,6 +544,42 @@ def advance_slot(context) -> int:
     return nxt
 
 
+# Slots skipped for the rest of a PROD run (no lens found there). Keyed on
+# the running task like _centred_start: a new PROD run starts with none.
+_skipped_slots = {"run": None, "slots": set()}
+
+
+def skipped_slots(context) -> set:
+    """The slots skipped in this task run (empty for a new run)."""
+    if context is not None and _skipped_slots["run"] is _run_key(context):
+        return set(_skipped_slots["slots"])
+    return set()
+
+
+def skip_slot(context, slot: int) -> None:
+    """Skip *slot* for the rest of this task run."""
+    if context is None:
+        return
+    key = _run_key(context)
+    if _skipped_slots["run"] is not key:
+        _skipped_slots.update(run=key, slots=set())
+    _skipped_slots["slots"].add(int(slot))
+
+
+def next_unskipped_slot(context) -> int:
+    """next_slot, advanced past the slots skipped in this run. CellError if
+    every slot is skipped."""
+    n = int(param(context, "n_slots"))
+    skipped = skipped_slots(context)
+    for _ in range(n):
+        slot = int(context.get_variable("next_slot", 1))
+        if slot not in skipped:
+            return slot
+        advance_slot(context)
+    raise CellError(f"no lens found in any of the {n} slots in this run (skipped: "
+                    f"{sorted(skipped)})")
+
+
 # ---------------------------------------------------------------------------
 # Vision / alignment
 # ---------------------------------------------------------------------------
@@ -575,9 +638,10 @@ def step(context, name):
     return context.step(name)
 
 
-def log_start_beam(devices: Dict, context) -> None:
+def log_start_beam(devices: Dict, context) -> Optional[float]:
     """One log line: which slot's lens, and the beam it gives at the start pose
-    (averaged over a few frames): diameter, ellipticity, brightness."""
+    (averaged over a few frames): diameter, ellipticity, brightness. Returns
+    the median diameter (um), None if no beam was found."""
     vision = _vision(devices)
     rows = []
     try:
@@ -593,12 +657,13 @@ def log_start_beam(devices: Dict, context) -> None:
     slot = held_lens(context)
     if not rows:
         vision.logger.warning(f"Lens from slot {slot}: no beam at the start pose")
-        return
+        return None
     a = np.array([r[:3] for r in rows], float)
     vision.logger.info(
         f"Lens from slot {slot} at the start pose: diameter {np.median(a[:, 0]):.0f} um, "
         f"ellipticity {np.median(a[:, 1]):.2f}, peak {np.median(a[:, 2]):.0f} counts"
         + (", SATURATED" if any(r[3] for r in rows) else ""))
+    return float(np.median(a[:, 0]))
 
 
 def run_calibration(devices: Dict, context, cfg: Optional[AlignConfig] = None):
@@ -612,7 +677,12 @@ def run_calibration(devices: Dict, context, cfg: Optional[AlignConfig] = None):
     beam_analysis.clear_trace()
     set_targets(devices, False)
     get_data = lambda: (vision.last_result() or {}).get("data")   # noqa: E731
-    log_start_beam(devices, context)
+    d_start = log_start_beam(devices, context)
+    no_lens = float(param(context, "no_lens_diameter_um"))
+    if no_lens > 0 and d_start is not None and d_start > no_lens:
+        raise NoLensError(f"no lens in the beam (slot {held_lens(context)}): the beam is "
+                          f"{d_start:.0f} um at the start pose, over no_lens_diameter_um "
+                          f"({no_lens:.0f} um)")
     start = current_pose(devices)
     start_offset = offset_from_align(devices, start) if start is not None else None
     if start_offset is not None and abs(start_offset[2]) > 1e-4:
@@ -630,6 +700,7 @@ def run_calibration(devices: Dict, context, cfg: Optional[AlignConfig] = None):
                 f"{zs:+.2f} mm from align_pose (not at the beam): z limits are taken "
                 f"relative to here")
             start_offset = None
+    set_speed(devices, context, "beam")       # every move from here is in front of the camera
     cal = calibrate(get_data, MecademicLensRobot(devices[ROBOT], "trf"), cfg,
                     log=vision.logger.info, should_abort=abort)
     _remember_centred_start(devices, context, start, cal)
@@ -821,7 +892,7 @@ def draw_logo(devices: Dict, context, cal, cfg: AlignConfig) -> None:
             robot.api.SetCartLinVel(max(0.01, dist / stroke_s))
             lens.go(target)
     finally:
-        robot.api.SetCartLinVel(float(param(context, "cart_lin_vel")))
+        robot.api.SetCartLinVel(float(param(context, "beam_lin_vel")))
 
     # 3. let the camera catch up with the last stroke, then hold the picture
     end = time.monotonic() + 1.25 * cal.delay_s + 0.5

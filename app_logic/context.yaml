@@ -34,13 +34,25 @@ params:
     default: 25.0
     editable_when_idle: true
     persist: true
-    description: Cartesian linear speed, mm/s.
+    description: Cartesian linear speed for transfers (pick up, drop off, to the beam, park), mm/s.
   cart_acc:
     type: float
     default: 25.0
     editable_when_idle: true
     persist: true
-    description: Cartesian acceleration, % of the maximum.
+    description: Cartesian acceleration for transfers (pick up, drop off, to the beam, park), % of the maximum.
+  beam_lin_vel:
+    type: float
+    default: 25.0
+    editable_when_idle: true
+    persist: true
+    description: Cartesian linear speed in front of the camera (calibration, alignment moves, logo except its timed strokes), mm/s.
+  beam_acc:
+    type: float
+    default: 25.0
+    editable_when_idle: true
+    persist: true
+    description: Cartesian acceleration in front of the camera (calibration, alignment, logo), % of the maximum.
 
   # --- Poses -----------------------------------------------------------------
   # The tool frame and poses are ROBOT variables now, set by the robot program
@@ -125,6 +137,12 @@ params:
     editable_when_idle: true
     persist: true
     description: How close to start_beam_diameter_um the starting beam must be, um.
+  no_lens_diameter_um:
+    type: float
+    default: 1250.0
+    editable_when_idle: true
+    persist: true
+    description: A beam larger than this at the start of calibration means no lens is in the beam (raw laser). PROD then puts the lens back anyway, skips that slot for the rest of the run and goes on; other tasks fault. 0 = off.
 
   # --- Logo (after alignment) -------------------------------------------------
   draw_logo:
